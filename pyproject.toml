@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wpadcheck"
+version = "1.0.0"
+description = "Check Web Proxy Auto-Discovery end to end: does wpad.<domain> resolve (and does that host really serve a PAC file, or is the record dangling), which hosts serve wpad.dat and which proxies it names, whether a missing record pushes the lookup to LLMNR / NBT-NS, and whether Group Policy disables WPAD on the clients."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "BegdeBekir"}]
+keywords = ["pentest", "security", "network", "wpad", "pac", "proxy", "responder", "mitm6", "group-policy"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Topic :: Security",
+    "Topic :: System :: Networking",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/BegdeBekir/WPADCheck"
+Issues = "https://github.com/BegdeBekir/WPADCheck/issues"
+
+[project.scripts]
+wpadcheck = "wpadcheck.cli:main"
+
+[tool.setuptools]
+packages = ["wpadcheck"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
