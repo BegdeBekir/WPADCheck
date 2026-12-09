@@ -84,8 +84,11 @@ def request(host: str, port: int, path: str = "/", method: str = "GET", headers:
     raw = socket.create_connection((host, port), timeout=timeout)
     s = raw
     try:
+        tls_version, cert_der = "", b""
         if tls:
             s = insecure_context().wrap_socket(raw, server_hostname=vhost or host)
+            # read these now: once the server closes the session, the SSL object no longer reports them
+            tls_version, cert_der = s.version() or "", s.getpeercert(binary_form=True) or b""
         s.settimeout(timeout)
         h = {"Host": vhost or (host if port in (80, 443) else "%s:%d" % (host, port)), "User-Agent": UA, "Accept": "*/*",
              "Connection": "close"}
@@ -104,9 +107,7 @@ def request(host: str, port: int, path: str = "/", method: str = "GET", headers:
                 break
             data += chunk
         r = parse(data)
-        if tls:
-            r.tls_version = s.version() or ""
-            r.cert_der = s.getpeercert(binary_form=True) or b""
+        r.tls_version, r.cert_der = tls_version, cert_der
         return r
     finally:
         s.close()

@@ -209,9 +209,33 @@ def _field(data: bytes, offset: int) -> bytes:
     return struct.pack("<HHI", len(data), len(data), offset)
 
 
+AV_CHANNEL_BINDINGS = 10
+
+
+def tls_cbt(cert_der: bytes) -> bytes:
+    """MsvAvChannelBindings value for a TLS server certificate: MD5 of the gss_channel_bindings_struct carrying
+    'tls-server-end-point:' + SHA-256(cert) (RFC 5929; SHA-256 also for the MD5 / SHA-1 signed certificates)."""
+    app = b"tls-server-end-point:" + hashlib.sha256(cert_der).digest()
+    return hashlib.md5(b"\x00" * 16 + struct.pack("<I", len(app)) + app).digest()
+
+
+def with_av(target_info: bytes, av_id: int, value: bytes) -> bytes:
+    """target_info with one AV pair added (or replaced) before MsvAvEOL."""
+    out, p = b"", 0
+    while p + 4 <= len(target_info):
+        aid, ln = struct.unpack_from("<HH", target_info, p)
+        if aid == AV_EOL:
+            break
+        if aid != av_id:
+            out += target_info[p:p + 4 + ln]
+        p += 4 + ln
+    return out + struct.pack("<HH", av_id, len(value)) + value + struct.pack("<HH", AV_EOL, 0)
+
+
 def authenticate(chal: Challenge, user: str = "", password: str = "", domain: str = "", nthash: bytes = b"",
-                 workstation: str = "", anon_lm_zero: bool = False) -> tuple[bytes, bytes]:
-    """AUTHENTICATE message and the exported session key. Empty user = anonymous."""
+                 workstation: str = "", anon_lm_zero: bool = False, channel_bindings: Optional[bytes] = None) -> tuple[bytes, bytes]:
+    """AUTHENTICATE message and the exported session key. Empty user = anonymous. channel_bindings: the 16-byte
+    MsvAvChannelBindings value (tls_cbt) to send, b"" for an explicit all-zero value, None to send the target info as is."""
     flags = chal.flags & ~NEGOTIATE_VERSION
     uni = True
     enc = (lambda s: s.encode("utf-16-le")) if uni else (lambda s: s.encode("latin-1"))
@@ -224,7 +248,10 @@ def authenticate(chal: Challenge, user: str = "", password: str = "", domain: st
         ntowf = hmac.new(key, (user.upper() + domain).encode("utf-16-le"), hashlib.md5).digest()
         client_chal = os.urandom(8)
         ts = chal.info.get(AV_TIMESTAMP) or int((time.time() + 11644473600) * 10_000_000)
-        temp = b"\x01\x01" + b"\x00" * 6 + struct.pack("<Q", ts) + client_chal + b"\x00" * 4 + chal.target_info_raw + b"\x00" * 4
+        info = chal.target_info_raw
+        if channel_bindings is not None:
+            info = with_av(info, AV_CHANNEL_BINDINGS, channel_bindings or b"\x00" * 16)
+        temp = b"\x01\x01" + b"\x00" * 6 + struct.pack("<Q", ts) + client_chal + b"\x00" * 4 + info + b"\x00" * 4
         proof = hmac.new(ntowf, chal.server_challenge + temp, hashlib.md5).digest()
         nt = proof + temp
         lm = b"\x00" * 24

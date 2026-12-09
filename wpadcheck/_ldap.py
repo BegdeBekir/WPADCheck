@@ -535,3 +535,82 @@ def domain_dn(name: str) -> str:
 
 def dn_to_domain(dn: str) -> str:
     return ".".join(p.split("=", 1)[1] for p in dn.split(",") if p.strip().upper().startswith("DC="))
+
+
+# --------------------------------------------------------------------------- CLDAP netlogon ping (MS-ADTS 6.3.3)
+
+NL_OPCODES = {23: "found", 25: "user unknown", 19: "found (legacy)", 21: "user unknown (legacy)"}
+
+
+def cldap_ping(host: str, domain: str = "", user: str = "", ntver: int = 0x16, timeout: float = 3.0, port: int = 389,
+               aac: int = 0x10):
+    """Unauthenticated UDP 'LDAP ping' -> parsed NETLOGON_SAM_LOGON_RESPONSE_EX dict, or None. With ``user``, the
+    opcode tells whether the DC knows an account of that name whose account control matches ``aac`` (ACB_NORMAL 0x10
+    for users, ACB_WSTRUST 0x80 for computers): 23 found / 25 unknown — no logon attempt, no failure event."""
+    import socket
+
+    def octets(v: int) -> str:
+        return "".join("\\%02x" % b for b in struct.pack("<I", v))
+    parts = ("(DnsDomain=%s)" % escape(domain) if domain else "") + \
+        ("(User=%s)(AAC=%s)" % (escape(user), octets(aac)) if user else "") + "(NtVer=%s)" % octets(ntver)
+    flt = compile_filter("(&%s)" % parts)
+    req = seq(ber_int(1), tlv(0x63, ber_str("") + ber_int(0, 0x0A) + ber_int(0, 0x0A) + ber_int(0) + ber_int(0) + ber_bool(False)
+                              + flt + seq(ber_str("Netlogon"))))
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(req, (host, port))
+        data, _ = s.recvfrom(65535)
+    except OSError:
+        return None
+    finally:
+        s.close()
+    try:
+        _, msg, _ = read_tlv(data)
+        for tag, op in children(msg):
+            if tag != 0x64:
+                continue
+            ch = children(op)
+            for _, attr in children(ch[1][1]):
+                a = children(attr)
+                if a[0][1].lower() == b"netlogon":
+                    vals = children(a[1][1])
+                    return parse_netlogon(vals[0][1]) if vals else None
+    except (IndexError, ValueError):
+        return None
+    return None
+
+
+def parse_netlogon(b: bytes) -> dict:
+    opcode = struct.unpack_from("<H", b, 0)[0]
+    out = {"opcode": opcode, "status": NL_OPCODES.get(opcode, str(opcode))}
+    if opcode not in (23, 25) or len(b) < 24:
+        return out
+    out["flags"] = struct.unpack_from("<I", b, 4)[0]
+    p = 24
+    names = []
+    for _ in range(8):
+        name, p = _nl_name(b, p)
+        names.append(name)
+    keys = ["forest", "domain", "dc_host", "netbios_domain", "netbios_dc", "user", "dc_site", "client_site"]
+    out.update(dict(zip(keys, names)))
+    return out
+
+
+def _nl_name(b: bytes, p: int, depth: int = 0):
+    """RFC 1035 compressed name with pointers relative to the start of the structure."""
+    labels, end = [], None
+    while p < len(b) and depth < 20:
+        n = b[p]
+        if n == 0:
+            p += 1
+            break
+        if n & 0xC0 == 0xC0:
+            if end is None:
+                end = p + 2
+            p = ((n & 0x3F) << 8) | b[p + 1]
+            depth += 1
+            continue
+        labels.append(b[p + 1:p + 1 + n].decode("utf-8", "replace"))
+        p += 1 + n
+    return ".".join(labels), (end if end is not None else p)

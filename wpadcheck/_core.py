@@ -159,6 +159,8 @@ def targets_from_results(path: str, services: Iterable[str] = (), ports: Iterabl
             continue
         port = r.get("port")
         sv = str(r.get("service") or "")
+        if not sv and str(r.get("url", "")).lower().startswith(("http://", "https://")):
+            sv = "https" if str(r["url"]).lower().startswith("https") else "http"  # WebInventory / PanelHunter rows
         if not services and not ports:
             out.append(Target(host, int(port) if port else None, sv))
         elif (port in ports) or (sv.lower() in services):

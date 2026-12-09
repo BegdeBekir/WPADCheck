@@ -144,3 +144,32 @@ def cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
         out += bytes(a ^ b for a, b in zip(decrypt_block(key, blk), prev))
         prev = blk
     return out
+
+
+def encrypt_block_any(key: bytes, block: bytes, _cache: dict = {}) -> bytes:
+    """AES encryption of one block with a 128, 192 or 256-bit key."""
+    rk = _cache.get(key)
+    if rk is None:
+        rk = _cache[key] = _expand_any(key)
+    rounds = len(rk) - 1
+    s = [b ^ k for b, k in zip(block, rk[0])]
+    for rnd in range(1, rounds + 1):
+        s = [SBOX[b] for b in s]
+        s = [s[((c + r) % 4) * 4 + r] for c in range(4) for r in range(4)]
+        if rnd != rounds:
+            out = []
+            for c in range(4):
+                a = s[c * 4:c * 4 + 4]
+                t = a[0] ^ a[1] ^ a[2] ^ a[3]
+                out += [a[i] ^ t ^ (_xtime(a[i] ^ a[(i + 1) % 4]) & 0xFF) for i in range(4)]
+            s = out
+        s = [b ^ k for b, k in zip(s, rk[rnd])]
+    return bytes(s)
+
+
+def cbc_encrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+    out, prev = b"", iv
+    for i in range(0, len(data), 16):
+        prev = encrypt_block_any(key, bytes(a ^ b for a, b in zip(data[i:i + 16], prev)))
+        out += prev
+    return out

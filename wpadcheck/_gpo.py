@@ -34,12 +34,67 @@ class Policy:
     user: list = field(default_factory=list)
     path: str = ""
     prefs: list = field(default_factory=list)     # [PrefEntry] from Machine and User Preferences\Registry\Registry.xml
+    secedit: dict = field(default_factory=dict)   # Machine\Microsoft\Windows NT\SecEdit\GptTmpl.inf: {section: {key: value}}
 
     def get(self, key: str, name: str, scope: str = "machine"):
         for e in (self.machine if scope == "machine" else self.user):
             if e.key.lower() == key.lower() and e.name.lower() == name.lower():
                 return e.value
         return None
+
+    def setting(self, key: str, name: str):
+        """A machine registry value however the GPO sets it: security options (GptTmpl.inf [Registry Values]),
+        Administrative Templates (Registry.pol) or Preferences (HKLM items that are not deleted / disabled). None if unset."""
+        path = ("machine\\" + key + "\\" + name).lower()
+        v = self.secedit.get("registry values", {}).get(path)
+        if v is not None:
+            return secedit_value(v)
+        v = self.get(key, name)
+        if v is not None:
+            return v
+        for p in self.prefs:
+            if p.scope == "machine" and p.hive.upper() in ("HKEY_LOCAL_MACHINE", "HKLM") and not p.disabled and p.action != "D" \
+                    and p.key.lower() == key.lower() and p.name.lower() == name.lower():
+                return p.int_value() if p.type in ("REG_DWORD", "REG_QWORD") else p.value
+        return None
+
+
+def parse_gpttmpl(data: bytes) -> dict:
+    """GptTmpl.inf (security template, usually UTF-16LE with BOM) -> {section (lower): {key (lower): raw value}}."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        text = data.decode("utf-16")
+    elif len(data) > 1 and data[1:2] == b"\x00":
+        text = data.decode("utf-16-le", "replace")
+    else:
+        text = data.decode("utf-8-sig", "replace")
+    out: dict = {}
+    sec = None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            sec = out.setdefault(line[1:-1].strip().lower(), {})
+            continue
+        if sec is not None and "=" in line:
+            k, v = line.split("=", 1)
+            sec[k.strip().lower()] = v.strip()
+    return out
+
+
+def secedit_value(raw: str):
+    """'4,5' -> 5; '1,"text"' -> 'text'; '7,a,b' -> ['a', 'b']; anything else as it is."""
+    t, _, v = raw.partition(",")
+    if t.strip() in ("4", "11"):
+        try:
+            return int(v.strip().strip('"'), 0)
+        except ValueError:
+            return v
+    if t.strip() == "7":
+        return [x.strip().strip('"') for x in v.split(",") if x.strip()]
+    if t.strip() in ("1", "2"):
+        return v.strip().strip('"')
+    return raw
 
 
 @dataclass
@@ -212,6 +267,10 @@ def read_policies(host: str, args, max_gpos: int = 2000) -> list | None:
                         x = _read(c, t.tree_id, base + "\\" + folder + "\\Preferences\\Registry\\Registry.xml")
                         if x:
                             p.prefs += parse_prefs_registry(x, scope)
+                    inf = _read(c, t.tree_id, base + "\\Machine\\Microsoft\\Windows NT\\SecEdit\\GptTmpl.inf") or \
+                        _read(c, t.tree_id, base + "\\MACHINE\\Microsoft\\Windows NT\\SecEdit\\GptTmpl.inf")
+                    if inf:
+                        p.secedit = parse_gpttmpl(inf)
                     out.append(p)
                 break  # one domain folder is enough (others are junctions / child domains replicated elsewhere)
         finally:

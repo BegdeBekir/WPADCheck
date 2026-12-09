@@ -93,6 +93,16 @@ class NegotiateInfo:
     system_time: int
     boot_time: int
     security_blob: bytes = b""
+    contexts: dict = field(default_factory=dict)   # 3.1.1 negotiate contexts in the reply: {type: data}
+
+    @property
+    def compression(self) -> list:
+        """Compression algorithms the server agreed to: 1 LZNT1, 2 LZ77, 3 LZ77+Huffman, 4 Pattern_V1, 5 LZ4."""
+        d = self.contexts.get(3, b"")
+        if len(d) < 8:
+            return []
+        n = struct.unpack_from("<H", d)[0]
+        return [struct.unpack_from("<H", d, 8 + 2 * i)[0] for i in range(n) if 10 + 2 * i <= len(d)]
 
 
 @dataclass
@@ -193,20 +203,28 @@ class SMB2:
 
     # -- negotiate --------------------------------------------------------------
 
-    def negotiate(self, dialects=(0x0202, 0x0210), signing_required: bool = False) -> NegotiateInfo:
+    def negotiate(self, dialects=(0x0202, 0x0210), signing_required: bool = False, compression: bool = False) -> NegotiateInfo:
+        """With compression (3.1.1 only), also offers a compression context (LZNT1, LZ77, LZ77+Huffman, Pattern_V1);
+        the algorithms the server picks show in the result's ``compression``."""
         dialects = list(dialects)
         contexts = b""
+        count = 0
         if 0x0311 in dialects:
             # Pre-auth integrity (SHA-512) + encryption (AES-128-GCM/CCM) contexts are mandatory for 3.1.1.
             pai = struct.pack("<HHI", 1, 38, 0) + struct.pack("<HHH", 1, 32, 1) + os.urandom(32)
             encc = struct.pack("<HHI", 2, 6, 0) + struct.pack("<HHH", 2, 2, 1)
             contexts = pai + b"\x00" * ((8 - len(pai) % 8) % 8) + encc
+            count = 2
+            if compression:
+                comp = struct.pack("<HHI", 3, 16, 0) + struct.pack("<HHIHHHH", 4, 0, 0, 1, 2, 3, 4)
+                contexts += b"\x00" * ((8 - len(contexts) % 8) % 8) + comp
+                count = 3
         dial = b"".join(struct.pack("<H", d) for d in dialects)
         fixed_len = 36 + len(dial)
         pad = (8 - (64 + fixed_len) % 8) % 8
         ctx_off = 64 + fixed_len + pad if contexts else 0
         body = struct.pack("<HHHHI16s", 36, len(dialects), 2 if signing_required else 1, 0, 0x7F, uuid.uuid4().bytes)
-        body += struct.pack("<IHH", ctx_off, 2 if contexts else 0, 0) if contexts else b"\x00" * 8
+        body += struct.pack("<IHH", ctx_off, count, 0) if contexts else b"\x00" * 8
         body += dial + (b"\x00" * pad + contexts if contexts else b"")
         status, hdr, rb = self._send(NEGOTIATE, body)
         if status != STATUS_SUCCESS:
@@ -216,7 +234,8 @@ class SMB2:
         self.dialect = dialect
         blob = (hdr + rb)[sb_off:sb_off + sb_len] if sb_len else b""
         return NegotiateInfo(DIALECTS.get(dialect, "0x%04x" % dialect), bool(sec_mode & 1), bool(sec_mode & 2),
-                             str(uuid.UUID(bytes_le=guid)), caps, max_read, sys_time, boot_time, blob)
+                             str(uuid.UUID(bytes_le=guid)), caps, max_read, sys_time, boot_time, blob,
+                             parse_contexts(hdr + rb) if dialect == 0x0311 else {})
 
     # -- session -----------------------------------------------------------------
 
@@ -407,6 +426,22 @@ class SMB2:
             self.tree_disconnect(tree.tree_id)
 
 
+def parse_contexts(msg: bytes) -> dict:
+    """Negotiate contexts of an SMB2 NEGOTIATE reply (64-byte header included): {context type: data}."""
+    out = {}
+    try:
+        count = struct.unpack_from("<H", msg, 64 + 6)[0]
+        off = struct.unpack_from("<I", msg, 64 + 60)[0]
+        for _ in range(count):
+            off += (8 - off % 8) % 8
+            ctype, ln = struct.unpack_from("<HH", msg, off)
+            out[ctype] = msg[off + 8:off + 8 + ln]
+            off += 8 + ln
+    except struct.error:
+        pass
+    return out
+
+
 def probe_dialects(host: str, port: int = 445, timeout: float = 5.0) -> dict:
     """Which SMB2/3 dialects the server accepts (one connection per dialect) and its signing policy."""
     out = {"dialects": [], "signing_required": None, "signing_enabled": None}
@@ -536,6 +571,21 @@ def _smb1_header(cmd: int, flags2: int = 0xC801, tid: int = 0, uid: int = 0, mid
     return struct.pack("<4sBIBH12sHHHH", b"\xffSMB", cmd, 0, 0x18, flags2, b"\x00" * 12, tid, os.getpid() & 0xFFFF, uid, mid)
 
 
+def _doublepulsar_ping(sock: socket.socket, tid: int, uid: int) -> Optional[bool]:
+    """The DoublePulsar implant answers a Trans2 SESSION_SETUP (subcommand 0x0e) with the multiplex ID raised by 16
+    (65 -> 81) and STATUS_NOT_IMPLEMENTED; a clean server answers with the multiplex ID unchanged. Same ping as Nmap's
+    smb-double-pulsar-backdoor: it only asks the implant whether it is there. None when no answer came back."""
+    words = struct.pack("<HHHHBBHIHHHHHBBH", 12, 0, 1, 0, 0, 0, 0, 0x0134EE00, 0, 12, 66, 0, 78, 1, 0, 0x000E)
+    sock.sendall(_nb(_smb1_header(0x32, tid=tid, uid=uid, mid=65) + bytes([15]) + words + struct.pack("<H", 13) + b"\x00" * 13))
+    try:
+        resp = _recv_nb(sock)
+    except (ConnectionError, OSError):
+        return None
+    if resp[:4] != b"\xffSMB" or len(resp) < 32:
+        return None
+    return struct.unpack("<H", resp[30:32])[0] == 81
+
+
 @dataclass
 class SMB1Info:
     supported: bool = False
@@ -550,10 +600,11 @@ class SMB1Info:
     extra: dict = field(default_factory=dict)
 
 
-def smb1_probe(host: str, port: int = 445, timeout: float = 5.0, check_ms17: bool = True) -> SMB1Info:
+def smb1_probe(host: str, port: int = 445, timeout: float = 5.0, check_ms17: bool = True, check_backdoor: bool = False) -> SMB1Info:
     """SMB1 negotiate (NT LM 0.12), anonymous session setup (native OS string), IPC$ tree connect and the
     read-only MS17-010 test: a PeekNamedPipe transaction on FID 0 answered with STATUS_INSUFF_SERVER_RESOURCES
-    means the server is missing the MS17-010 patch (same logic as Nmap's smb-vuln-ms17-010)."""
+    means the server is missing the MS17-010 patch (same logic as Nmap's smb-vuln-ms17-010). With check_backdoor,
+    also the DoublePulsar ping (see _doublepulsar_ping); the result lands in info.extra["doublepulsar"]."""
     info = SMB1Info()
     try:
         sock = socket.create_connection((host, port), timeout=timeout)
@@ -616,9 +667,13 @@ def smb1_probe(host: str, port: int = 445, timeout: float = 5.0, check_ms17: boo
         status = struct.unpack("<I", resp[5:9])[0]
         tid = struct.unpack("<H", resp[24:26])[0]
         info.anonymous_ipc = status == 0
-        if status != 0 or not check_ms17:
+        if status != 0 or not (check_ms17 or check_backdoor):
             if status != 0:
                 info.detail = "anonymous IPC$ access refused (0x%08X) — MS17-010 not tested" % status
+            return info
+        if check_backdoor:
+            info.extra["doublepulsar"] = _doublepulsar_ping(sock, tid, uid)
+        if not check_ms17:
             return info
         # SMB_COM_TRANSACTION, PeekNamedPipe (0x23) on FID 0
         params = struct.pack("<HHHHBBHIHHHHHBB", 0, 0, 0xFFFF, 0xFFFF, 0, 0, 0, 0, 0, 0x4A, 0, 0x4A, 2, 0, 0)
