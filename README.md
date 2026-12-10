@@ -4,6 +4,10 @@
 
 **Check Web Proxy Auto-Discovery end to end: does wpad.<domain> resolve (and does that host really serve a PAC file, or is the record dangling), which hosts serve wpad.dat and which proxies it names, whether a missing record pushes the lookup to LLMNR / NBT-NS, and whether Group Policy disables WPAD on the clients.**
 
+![WPADCheck — a real run](docs/demo.svg)
+
+<sub>A real run, recorded for this README — where it ran is in the window title and under [Tested against](#tested-against).</sub>
+
 WPAD turns a single name lookup into control of a client's web proxy, and with it NTLM authentication from every
 HTTP client on the machine. Which way it fails depends on the domain:
 
